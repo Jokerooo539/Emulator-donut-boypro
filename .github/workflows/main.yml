@@ -1,10 +1,18 @@
-name: Build Donut Boy Pro APK
+name: Build Donut Boy Pro
 
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - main
+    paths:
+      - "project.zip"
+      - "update.zip"
+      - ".github/workflows/build-apk.yml"
+  workflow_dispatch:
+    inputs:
+      release_for_play_store:
+        description: "Build a Play Store upload AAB (requires upload-keystore GitHub secrets)"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,66 +20,96 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    env:
+      PLAY_STORE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.release_for_play_store || false }}
 
     steps:
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
 
       - name: Set up Java 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Android SDK packages
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build packages
         run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;27.0.12077973" \
+          sdkmanager --install \\
+            "platform-tools" \\
+            "platforms;android-36" \\
+            "build-tools;35.0.0" \\
+            "ndk;27.0.12077973" \\
             "cmake;3.22.1"
 
-      - name: Extract project and apply update
+      - name: Configure Play Store upload signing
+        if: env.PLAY_STORE_RELEASE == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p "$RUNNER_TEMP/donutboy"
-          unzip -q project.zip -d "$RUNNER_TEMP/donutboy"
+          set -euo pipefail
+          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "Missing ANDROID_KEYSTORE_BASE64 secret"; exit 1; }
+          test -n "$ANDROID_KEYSTORE_PASSWORD" || { echo "Missing ANDROID_KEYSTORE_PASSWORD secret"; exit 1; }
+          test -n "$ANDROID_KEY_ALIAS" || { echo "Missing ANDROID_KEY_ALIAS secret"; exit 1; }
+          test -n "$ANDROID_KEY_PASSWORD" || { echo "Missing ANDROID_KEY_PASSWORD secret"; exit 1; }
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/donutboy-upload.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/donutboy-upload.jks" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
 
+      - name: Extract project and apply performance update
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/donutboy-project"
+          unzip -q project.zip -d "$RUNNER_TEMP/donutboy-project"
           if [ -f update.zip ]; then
-            unzip -q -o update.zip -d "$RUNNER_TEMP/donutboy"
+            unzip -q -o update.zip -d "$RUNNER_TEMP/donutboy-project"
           fi
+          test -f "$RUNNER_TEMP/donutboy-project/gradlew"
+          test -f "$RUNNER_TEMP/donutboy-project/app/build.gradle.kts"
 
-          # Find the Gradle project root in case the ZIP contains a wrapper folder.
-          GRADLEW="$(find "$RUNNER_TEMP/donutboy" -type f -name gradlew -print -quit)"
-          if [ -z "$GRADLEW" ]; then
-            echo "ERROR: gradlew was not found after extracting project.zip and update.zip"
-            exit 1
-          fi
-          PROJECT_DIR="$(dirname "$GRADLEW")"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('project.zip', 'update.zip') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
 
-      - name: Build release APK
+      - name: Build installable release APK
+        working-directory: ${{ runner.temp }}/donutboy-project
         run: |
-          cd "$PROJECT_DIR"
-          chmod +x ./gradlew
-          ./gradlew --no-daemon --stacktrace :app:assembleRelease
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
 
-          APK_PATH="app/build/outputs/apk/release/app-release.apk"
-          if [ ! -f "$APK_PATH" ]; then
-            echo "ERROR: Expected release APK was not created: $APK_PATH"
-            find app/build/outputs -maxdepth 5 -type f -print || true
-            exit 1
+      - name: Build Play Store App Bundle
+        if: env.PLAY_STORE_RELEASE == 'true'
+        working-directory: ${{ runner.temp }}/donutboy-project
+        run: ./gradlew :app:bundleRelease --no-daemon
+
+      - name: Collect build outputs
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cp "$RUNNER_TEMP/donutboy-project/app/build/outputs/apk/release/app-release.apk" \\
+             artifacts/DonutBoyPro-test-or-release.apk
+          if [ "$PLAY_STORE_RELEASE" = "true" ]; then
+            cp "$RUNNER_TEMP/donutboy-project/app/build/outputs/bundle/release/app-release.aab" \\
+               artifacts/DonutBoyPro-Play-Store.aab
           fi
 
-          mkdir -p "$GITHUB_WORKSPACE/apk"
-          cp "$APK_PATH" "$GITHUB_WORKSPACE/apk/DonutBoyPro.apk"
-
-      - name: Upload APK artifact
+      - name: Upload APK and optional AAB
         uses: actions/upload-artifact@v4
         with:
-          name: DonutBoyPro-APK
-          path: apk/DonutBoyPro.apk
+          name: DonutBoyPro-build
+          path: artifacts/*
           if-no-files-found: error
