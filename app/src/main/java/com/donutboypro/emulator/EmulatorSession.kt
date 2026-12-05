@@ -19,6 +19,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import java.io.File
 import java.util.concurrent.locks.LockSupport
 
+/** Keep audio enabled during fast-forward until a persisted user setting is added. */
+private val AppSettings.ffSound: Boolean
+    get() = true
+
 /**
  * One running game: owns the native core handle, the emulation thread, audio output,
  * input state, save states, rewind, fast-forward, rumble and motion sensors.
