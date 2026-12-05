@@ -5,7 +5,7 @@ on:
     paths:
       - "project.zip"
       - "update.zip"
-      - ".github/workflows/build-apk.yml"
+      - ".github/workflows/main.yml"
   workflow_dispatch:
     inputs:
       release_for_play_store:
@@ -38,11 +38,11 @@ jobs:
 
       - name: Install Android build packages
         run: |
-          sdkmanager --install \\
-            "platform-tools" \\
-            "platforms;android-36" \\
-            "build-tools;35.0.0" \\
-            "ndk;27.0.12077973" \\
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973" \
             "cmake;3.22.1"
 
       - name: Configure Play Store upload signing
@@ -100,10 +100,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          cp "$RUNNER_TEMP/donutboy-project/app/build/outputs/apk/release/app-release.apk" \\
+          cp "$RUNNER_TEMP/donutboy-project/app/build/outputs/apk/release/app-release.apk" \
              artifacts/DonutBoyPro-test-or-release.apk
           if [ "$PLAY_STORE_RELEASE" = "true" ]; then
-            cp "$RUNNER_TEMP/donutboy-project/app/build/outputs/bundle/release/app-release.aab" \\
+            cp "$RUNNER_TEMP/donutboy-project/app/build/outputs/bundle/release/app-release.aab" \
                artifacts/DonutBoyPro-Play-Store.aab
           fi
 
