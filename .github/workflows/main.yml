@@ -5,6 +5,7 @@ on:
     paths:
       - "project.zip"
       - "update.zip"
+      - "app/**"
       - ".github/workflows/main.yml"
   workflow_dispatch:
     inputs:
@@ -81,6 +82,10 @@ jobs:
           unzip -q project.zip -d "$RUNNER_TEMP/donutboy-project"
           if [ -f update.zip ]; then
             unzip -q -o update.zip -d "$RUNNER_TEMP/donutboy-project"
+          fi
+          # Overlay the deduplicated source files merged from Knockoffrepo-.
+          if [ -d app ]; then
+            cp -a app/. "$RUNNER_TEMP/donutboy-project/app/"
           fi
           test -f "$RUNNER_TEMP/donutboy-project/gradlew"
           test -f "$RUNNER_TEMP/donutboy-project/app/build.gradle.kts"
