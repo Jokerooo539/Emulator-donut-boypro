@@ -13,11 +13,17 @@ import android.os.Build
 import android.os.Process
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.util.Log
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import java.io.File
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.LockSupport
+
+/** A preallocated PCM block passed from the emulation thread to the audio worker. */
+private class PcmChunk(val samples: ShortArray, var length: Int = 0)
 
 /** Keep audio enabled during fast-forward until a persisted user setting is added. */
 private val AppSettings.ffSound: Boolean
@@ -58,9 +64,17 @@ class EmulatorSession(
     private val imageBitmaps: Array<ImageBitmap> = Array(bitmaps.size) { bitmaps[it].asImageBitmap() }
     private val pixels = IntArray(SCREEN_W * SCREEN_H)
 
-    private var audio: AudioTrack? = null
-    private var audioPlaying = false
+    @Volatile private var audio: AudioTrack? = null
+    @Volatile private var audioPlaying = false
     private var audioFactor = 1
+    private val audioLock = Any()
+    private val audioQueue = ArrayBlockingQueue<PcmChunk>(AUDIO_QUEUE_DEPTH)
+    private val freeAudioChunks = ArrayBlockingQueue<PcmChunk>(AUDIO_QUEUE_DEPTH).apply {
+        repeat(AUDIO_QUEUE_DEPTH) { add(PcmChunk(ShortArray(AUDIO_BUFFER_FRAMES * 2))) }
+    }
+    @Volatile private var audioWorkerRunning = false
+    private var audioWorker: Thread? = null
+    @Volatile private var audioQueueDrops = 0L
 
     private val inputLock = Any()
     private var touchMask = 0
@@ -163,7 +177,10 @@ class EmulatorSession(
     fun start() {
         if (running || closed) return
         running = true
-        if (settings.audioEnabled) audio = createAudio(bridge.audioSampleRate(handle))
+        if (settings.audioEnabled) {
+            audio = createAudio(bridge.audioSampleRate(handle))
+            if (audio != null) startAudioWorker()
+        }
         if (settings.motionControls) startSensors()
         thread = Thread({ loop() }, "DonutEmulator").also { it.start() }
     }
@@ -176,7 +193,12 @@ class EmulatorSession(
         closed = true
         running = false
         stopSensors()
-        runCatching { audio?.stop() }   // also unblocks a pending audio write
+        audioWorkerRunning = false
+        audioQueue.clear()
+        // stop() is deliberately outside audioLock: it must be able to unblock a
+        // worker currently inside AudioTrack.write().
+        runCatching { audio?.stop() }
+        runCatching { audioWorker?.join(750) }
         runCatching { thread?.join(1500) }
         runCatching { audio?.release() }
         audio = null
@@ -278,23 +300,37 @@ class EmulatorSession(
         var fpsStart = System.nanoTime()
         var fpsFrames = 0
         var lastAutoSave = System.nanoTime()
+        var previousFrameStart = 0L
+        var diagnosticStart = System.nanoTime()
+        var missedDeadlines = 0L
+        var frameSampleCount = 0
+        var frameSampleIndex = 0
+        val frameIntervals = LongArray(FRAME_DIAGNOSTIC_SAMPLES)
 
         while (running) {
             if (paused) {
                 if (audioPlaying) {
-                    runCatching { audio?.pause(); audio?.flush() }
                     audioPlaying = false
+                    clearQueuedAudio()
+                    synchronized(audioLock) { runCatching { audio?.pause(); audio?.flush() } }
                 }
                 try { Thread.sleep(20) } catch (e: InterruptedException) { /* ignore */ }
                 nextDeadline = System.nanoTime()
                 continue
             }
+            val frameStartNs = System.nanoTime()
+            if (previousFrameStart != 0L) {
+                frameIntervals[frameSampleIndex] = frameStartNs - previousFrameStart
+                frameSampleIndex = (frameSampleIndex + 1) % FRAME_DIAGNOSTIC_SAMPLES
+                frameSampleCount = (frameSampleCount + 1).coerceAtMost(FRAME_DIAGNOSTIC_SAMPLES)
+            }
+            previousFrameStart = frameStartNs
+
             val s = settings
             val a = audio
             if (a != null && !audioPlaying) {
-                // Start with ~50 ms of silence so the first frames cannot underrun and crackle.
-                runCatching { a.write(ShortArray((baseRate / 20) * 2), 0, (baseRate / 20) * 2) }
-                runCatching { a.play() }
+                clearQueuedAudio()
+                synchronized(audioLock) { runCatching { a.play() } }
                 audioPlaying = true
             }
 
@@ -322,7 +358,7 @@ class EmulatorSession(
             val wantAudio = a != null && !isRewinding && (!ff || s.ffSound)
             val factor = if (ff && s.ffSound) speed else 1
             if (a != null && factor != audioFactor) {
-                runCatching { a.setPlaybackRate(baseRate * factor) }
+                synchronized(audioLock) { runCatching { a.setPlaybackRate(baseRate * factor) } }
                 audioFactor = factor
             }
             for (i in 0 until speed) {
@@ -330,7 +366,7 @@ class EmulatorSession(
                 val r = bridge.runFrame(handle, if (last) pixels else null, if (wantAudio) audioBuf else null, isRewinding)
                 if (r < 0) { running = false; break }
                 if (a != null && wantAudio && r > 0) {
-                    runCatching { a.write(audioBuf, 0, r * 2) }
+                    enqueueAudio(audioBuf, r * 2)
                 }
             }
             if (!running) break
@@ -350,7 +386,8 @@ class EmulatorSession(
                 if (gifFrames >= MAX_GIF_FRAMES) stopGif()
             }
 
-            // (audio is written right after each emulated frame above; the blocking write keeps us in step with the speaker)
+            // Audio is consumed independently by the audio worker; the emulation
+            // thread never waits for the speaker to accept PCM samples.
 
             // rumble
             if (s.rumble && bridge.rumbleLevel(handle) > 0.5f) buzz(40)
@@ -371,15 +408,89 @@ class EmulatorSession(
                 fpsStart = nowNs
             }
 
-            // pacing
+            // pacing and rolling frame-time diagnostics
             nextDeadline += (baseFrameNs / speed).toLong()
             val remaining = nextDeadline - System.nanoTime()
             if (remaining > 0) LockSupport.parkNanos(remaining)
-            else if (remaining < -100_000_000L) nextDeadline = System.nanoTime()
+            else {
+                missedDeadlines++
+                if (remaining < -100_000_000L) nextDeadline = System.nanoTime()
+            }
+
+            val diagnosticNow = System.nanoTime()
+            if (diagnosticNow - diagnosticStart >= DIAGNOSTIC_INTERVAL_NS) {
+                if (frameSampleCount > 0) {
+                    val sorted = frameIntervals.copyOf(frameSampleCount).sorted()
+                    val p50 = sorted[(sorted.size - 1) * 50 / 100] / 1_000_000.0
+                    val p95 = sorted[(sorted.size - 1) * 95 / 100] / 1_000_000.0
+                    val p99 = sorted[(sorted.size - 1) * 99 / 100] / 1_000_000.0
+                    Log.d(TAG, "frame interval ms p50=$p50 p95=$p95 p99=$p99; missed=$missedDeadlines; audioDrops=$audioQueueDrops")
+                }
+                diagnosticStart = diagnosticNow
+                missedDeadlines = 0L
+            }
         }
     }
 
     // ----- helpers -----
+
+    private fun startAudioWorker() {
+        if (audioWorkerRunning) return
+        audioWorkerRunning = true
+        audioWorker = Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            while (audioWorkerRunning || audioQueue.isNotEmpty()) {
+                val chunk = try {
+                    audioQueue.poll(20, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    null
+                } ?: continue
+                try {
+                    var offset = 0
+                    while (offset < chunk.length && audioWorkerRunning && audioPlaying) {
+                        val written = synchronized(audioLock) {
+                            val track = audio
+                            if (track != null && audioPlaying) {
+                                track.write(chunk.samples, offset, chunk.length - offset)
+                            } else -1
+                        }
+                        if (written <= 0) break
+                        offset += written
+                    }
+                } catch (_: Throwable) {
+                    // Audio output failures must not terminate emulation.
+                } finally {
+                    chunk.length = 0
+                    freeAudioChunks.offer(chunk)
+                }
+            }
+        }, "DonutAudio").also { it.start() }
+    }
+
+    private fun enqueueAudio(source: ShortArray, sampleCount: Int) {
+        if (sampleCount <= 0 || !audioWorkerRunning || !audioPlaying) return
+        val chunk = freeAudioChunks.poll()
+        if (chunk == null) {
+            audioQueueDrops++
+            return
+        }
+        val count = sampleCount.coerceAtMost(chunk.samples.size)
+        System.arraycopy(source, 0, chunk.samples, 0, count)
+        chunk.length = count
+        if (!audioQueue.offer(chunk)) {
+            chunk.length = 0
+            freeAudioChunks.offer(chunk)
+            audioQueueDrops++
+        }
+    }
+
+    private fun clearQueuedAudio() {
+        while (true) {
+            val chunk = audioQueue.poll() ?: break
+            chunk.length = 0
+            freeAudioChunks.offer(chunk)
+        }
+    }
 
     @Suppress("DEPRECATION")
     private fun createAudio(rate: Int): AudioTrack? = try {
@@ -427,6 +538,10 @@ class EmulatorSession(
         const val SCREEN_H = 160
         const val GBA_FPS = 59.7275
         const val AUDIO_BUFFER_FRAMES = 8192
+        const val AUDIO_QUEUE_DEPTH = 4
+        const val FRAME_DIAGNOSTIC_SAMPLES = 300
+        const val DIAGNOSTIC_INTERVAL_NS = 5_000_000_000L
+        const val TAG = "DonutBoyProPerf"
         const val QUICK_ROTATION_SLOTS = 4
         const val MANUAL_SLOTS = 8
         const val MAX_GIF_FRAMES = 600
