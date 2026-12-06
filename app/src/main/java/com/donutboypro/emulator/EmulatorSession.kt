@@ -6,6 +6,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
@@ -494,14 +495,38 @@ class EmulatorSession(
 
     @Suppress("DEPRECATION")
     private fun createAudio(rate: Int): AudioTrack? = try {
-        val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+        val channelMask = AudioFormat.CHANNEL_OUT_STEREO
+        val encoding = AudioFormat.ENCODING_PCM_16BIT
+        val minBuf = AudioTrack.getMinBufferSize(rate, channelMask, encoding)
         if (minBuf <= 0) {
             null
         } else {
-            val track = AudioTrack(
-                AudioManager.STREAM_MUSIC, rate, AudioFormat.CHANNEL_OUT_STEREO,
-                AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 3, (rate / 8) * 4), AudioTrack.MODE_STREAM
-            )
+            // Keep the platform queue short: the previous 3x/large fixed buffer
+            // could add noticeable audio latency even when emulation was on time.
+            val targetBufferBytes = maxOf(minBuf, (rate / 20) * 4) // about 50 ms
+            val track = if (Build.VERSION.SDK_INT >= 26) {
+                val attributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                val format = AudioFormat.Builder()
+                    .setSampleRate(rate)
+                    .setChannelMask(channelMask)
+                    .setEncoding(encoding)
+                    .build()
+                AudioTrack.Builder()
+                    .setAudioAttributes(attributes)
+                    .setAudioFormat(format)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(targetBufferBytes)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .build()
+            } else {
+                AudioTrack(
+                    AudioManager.STREAM_MUSIC, rate, channelMask, encoding,
+                    maxOf(minBuf, targetBufferBytes), AudioTrack.MODE_STREAM
+                )
+            }
             if (track.state == AudioTrack.STATE_INITIALIZED) track else { track.release(); null }
         }
     } catch (t: Throwable) {
@@ -537,8 +562,8 @@ class EmulatorSession(
         const val SCREEN_W = 240
         const val SCREEN_H = 160
         const val GBA_FPS = 59.7275
-        const val AUDIO_BUFFER_FRAMES = 8192
-        const val AUDIO_QUEUE_DEPTH = 4
+        const val AUDIO_BUFFER_FRAMES = 2048
+        const val AUDIO_QUEUE_DEPTH = 2
         const val FRAME_DIAGNOSTIC_SAMPLES = 300
         const val DIAGNOSTIC_INTERVAL_NS = 5_000_000_000L
         const val TAG = "DonutBoyProPerf"
