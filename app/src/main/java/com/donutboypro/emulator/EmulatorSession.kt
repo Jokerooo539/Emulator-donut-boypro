@@ -76,6 +76,7 @@ class EmulatorSession(
     @Volatile private var audioWorkerRunning = false
     private var audioWorker: Thread? = null
     @Volatile private var audioQueueDrops = 0L
+    @Volatile private var audioWriteErrors = 0L
 
     private val inputLock = Any()
     private var touchMask = 0
@@ -425,7 +426,8 @@ class EmulatorSession(
                     val p50 = sorted[(sorted.size - 1) * 50 / 100] / 1_000_000.0
                     val p95 = sorted[(sorted.size - 1) * 95 / 100] / 1_000_000.0
                     val p99 = sorted[(sorted.size - 1) * 99 / 100] / 1_000_000.0
-                    Log.d(TAG, "frame interval ms p50=$p50 p95=$p95 p99=$p99; missed=$missedDeadlines; audioDrops=$audioQueueDrops")
+                    val underruns = if (Build.VERSION.SDK_INT >= 24) runCatching { audio?.underrunCount ?: -1 }.getOrDefault(-1) else -1
+                    Log.d(TAG, "frame interval ms p50=$p50 p95=$p95 p99=$p99; missed=$missedDeadlines; audioDrops=$audioQueueDrops; audioUnderruns=$underruns; audioWriteErrors=$audioWriteErrors")
                 }
                 diagnosticStart = diagnosticNow
                 missedDeadlines = 0L
@@ -460,6 +462,7 @@ class EmulatorSession(
                     }
                 } catch (_: Throwable) {
                     // Audio output failures must not terminate emulation.
+                    audioWriteErrors++
                 } finally {
                     chunk.length = 0
                     freeAudioChunks.offer(chunk)
@@ -479,8 +482,17 @@ class EmulatorSession(
         System.arraycopy(source, 0, chunk.samples, 0, count)
         chunk.length = count
         if (!audioQueue.offer(chunk)) {
-            chunk.length = 0
-            freeAudioChunks.offer(chunk)
+            // Prefer the newest audio over stale queued audio. This bounds latency
+            // after a scheduling hiccup instead of playing an increasingly delayed queue.
+            val stale = audioQueue.poll()
+            if (stale != null) {
+                stale.length = 0
+                freeAudioChunks.offer(stale)
+            }
+            if (!audioQueue.offer(chunk)) {
+                chunk.length = 0
+                freeAudioChunks.offer(chunk)
+            }
             audioQueueDrops++
         }
     }
